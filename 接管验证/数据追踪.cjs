@@ -63,7 +63,7 @@ function loadWith(file, dependencies, env = {}) {
   return module.exports;
 }
 
-function makeHarness(appDir) {
+function makeHarness(appDir, additionalBooks = {}) {
   const sqlite = new DatabaseSync(':memory:');
   const database = {
     exec: sql => sqlite.exec(sql),
@@ -96,8 +96,9 @@ function makeHarness(appDir) {
   const parser = loadWith(path.join(appDir, 'parsers/meituan_guandian.js'), {
     xlsx: {
       readFile(name) {
-        if (!Object.hasOwn(sheets, name)) throw new Error('测试报表读取失败');
-        return { SheetNames: ['sheet'], Sheets: { sheet: sheets[name] } };
+        const book = additionalBooks[name] || (Object.hasOwn(sheets, name) && { sheet: sheets[name] });
+        if (!book) throw new Error('测试报表读取失败');
+        return { SheetNames: Object.keys(book), Sheets: book };
       },
       utils: { sheet_to_json: sheet => sheet },
     },
@@ -192,6 +193,128 @@ assert.equal(revised.records('2026-11-18').length, 0);
 assert.equal(revised.records('2026-11-19').length, 3);
 
 assert.equal(revised.monthView(sampleDay).body.stores[0].month_cum,204);
+
+function datedSheet(days) {
+  const rows = reportSheet(days[0]);
+  const start = days[0].replaceAll('-', '/'), end = days.at(-1).replaceAll('-', '/');
+  rows[1][0] = `营业日期【${start}-${end}】`;
+  rows[2][0] = '城市';
+  rows[2].splice(7, 5, '优惠金额(元)', '营业收入(元)', '到手率', '订单量', '用餐人数');
+  rows.length = 5;
+  for (const [index, day] of days.entries()) {
+    rows.push([day, ...reportSheet(day, index)[5]]);
+  }
+  for (const [index, row] of rows.slice(0, 5).entries()) row.unshift(index === 2 ? '营业日期' : '');
+  rows.push(['', '合计', '--']);
+  return rows;
+}
+
+const twoDays = ['2026-11-26', '2026-11-27'];
+const earlyDays = Array.from({ length: 18 }, (_, index) => '2026-11-' + String(index + 1).padStart(2, '0'));
+const nonconsecutiveDays = ['2026-11-28', '2026-12-02'];
+const monthDays = Array.from({ length: 31 }, (_, index) => '2026-12-' + String(index + 1).padStart(2, '0'));
+const aggregate = reportSheet(twoDays[0]);
+aggregate[1][0] = '营业日期【2026/11/26-2026/11/27】';
+const duplicate = datedSheet(twoDays);
+duplicate.push([...duplicate[5]]);
+const outOfRange = datedSheet(twoDays);
+outOfRange[6][0] = '2026-11-28';
+const invalidDate = datedSheet(twoDays);
+invalidDate[6][0] = '2026-11-31';
+const otherStore = datedSheet(twoDays);
+otherStore[6][2] = '测试品牌（金盏店）';
+const invalidIncome = datedSheet(twoDays);
+invalidIncome[6][9] = 999;
+const imports = makeHarness(candidate, {
+  aggregate: { summary: aggregate },
+  two: { detail: datedSheet(twoDays) },
+  tabs: { cover: [['封面']], first: reportSheet(twoDays[0]), second: reportSheet(twoDays[1], 1) },
+  first: { detail: reportSheet(twoDays[0]) },
+  second: { detail: reportSheet(twoDays[1], 1) },
+  early: { detail: datedSheet(earlyDays) },
+  single: { detail: reportSheet('2026-11-30') },
+  nonconsecutive: { detail: datedSheet(nonconsecutiveDays) },
+  month: { detail: datedSheet(monthDays) },
+  duplicate: { detail: duplicate },
+  outOfRange: { detail: outOfRange },
+  invalidDate: { detail: invalidDate },
+  otherStore: { detail: otherStore },
+  invalidIncome: { detail: invalidIncome },
+});
+function uploadFiles(mode, names, confirmations) {
+  const files = names.map(name => ({ fieldname: 'files', path: name, originalname: `${name}.xlsx` }));
+  return imports.invoke('POST /api/upload', { files, query: { mode }, body: { confirmations: JSON.stringify(confirmations) } });
+}
+
+for (const [file, message] of [
+  ['aggregate', /11-26 至 2026-11-27.*区间合计.*逐日明细/],
+  ['duplicate', /门店和日期重复/],
+  ['outOfRange', /第 7 行.*超出报表日期范围/],
+  ['invalidDate', /第 7 行.*无效/],
+  ['otherStore', /2026-11-27.*非本店数据/],
+  ['invalidIncome', /2026-11-27.*与全店不符/],
+]) {
+  const invalid = imports.upload(file);
+  assert.equal(invalid.statusCode, 422, file);
+  assert.match(invalid.body.error, message, file);
+}
+assert.equal(imports.records(twoDays[0]).length, 0);
+assert.equal(imports.upload('early').body.total_inserted, 54);
+const earlyRecords = earlyDays.map(imports.records);
+const twoDayPreview = uploadFiles('preview', ['two']);
+const twoDayFile = twoDayPreview.body.files[0];
+assert.deepEqual(twoDayFile.dates, twoDays);
+assert.deepEqual(twoDayFile.reports.map(day => day.amounts[0].after), [200, 204]);
+assert.equal(uploadFiles('preview', ['tabs']).body.files[0].token, twoDayFile.token);
+assert.equal(uploadFiles('preview', ['two', 'second']).body.failed.length, 1);
+assert.equal(imports.records(twoDays[0]).length, 0);
+assert.equal(imports.upload('second').statusCode, 200);
+const stale = uploadFiles('confirm', ['two'], [twoDayFile.token]);
+assert.equal(stale.statusCode, 422);
+assert.match(stale.body.error, /重新预览/);
+assert.equal(imports.records(twoDays[0]).length, 0);
+imports.sqlite.exec(`
+  CREATE TRIGGER test_later_date_failure BEFORE INSERT ON records
+  WHEN NEW.date = '2026-11-27' AND NEW.platform = 'taobao_flash'
+  BEGIN SELECT RAISE(ABORT, 'synthetic later-date failure'); END;
+`);
+const mixed = imports.upload('two', 'single');
+assert.equal(mixed.body.failed.length, 1);
+assert.equal(mixed.body.total_inserted, 3);
+assert.equal(imports.records('2026-11-30').length, 3);
+assert.equal(imports.records(twoDays[0]).length, 0);
+assert.equal(imports.invoke('GET /api/import-history', { query: { date: twoDays[0] } }).body.length, 0);
+imports.sqlite.exec('DROP TRIGGER test_later_date_failure');
+const refreshed = uploadFiles('preview', ['two']);
+assert.equal(uploadFiles('confirm', ['two'], [refreshed.body.files[0].token]).body.total_inserted, 6);
+const dailyFiles = uploadFiles('preview', ['first', 'second']).body.files;
+assert.deepEqual(dailyFiles.map(file => file.date), twoDays);
+assert.equal(uploadFiles('confirm', ['first', 'second'], dailyFiles.map(file => file.token)).body.total_inserted, 6);
+assert.deepEqual(twoDays.map(date => imports.dashboard(date).body.daily.income), [200, 204]);
+assert.deepEqual(imports.monthView(twoDays[0]).body.stores[0].days.slice(25, 27).map(day => day.income), [200, null]);
+assert.deepEqual(imports.monthView(twoDays[1]).body.stores[0].days.slice(25, 27).map(day => day.income), [200, 204]);
+const reviewStore = imports.invoke('GET /api/month-view', { query: { month: '2026-11' } }).body.stores[0];
+assert.deepEqual(reviewStore.days.slice(24, 28).map(day => day.income), [null, 200, 204, null]);
+assert.equal(reviewStore.month_cum, reviewStore.days.reduce((sum, day) => sum + (day.income ?? 0), 0));
+assert.deepEqual(earlyDays.map(imports.records), earlyRecords);
+for (let day = 19; day <= 25; day++) assert.equal(imports.records(`2026-11-${day}`).length, 0);
+
+const nonconsecutivePreview = uploadFiles('preview', ['nonconsecutive']);
+const nonconsecutiveFile = nonconsecutivePreview.body.files[0];
+assert.deepEqual(nonconsecutiveFile.dates, nonconsecutiveDays);
+assert.equal(uploadFiles('confirm', ['nonconsecutive'], [nonconsecutiveFile.token]).body.total_inserted, 6);
+assert.deepEqual(nonconsecutiveDays.map(date => imports.dashboard(date).body.daily.income), [200, 204]);
+assert.equal(imports.records('2026-11-29').length, 0);
+assert.equal(imports.records('2026-12-01').length, 0);
+
+const monthPreview = uploadFiles('preview', ['month']);
+const monthResult = uploadFiles('confirm', ['month'], [monthPreview.body.files[0].token]);
+assert.equal(monthResult.body.total_inserted, 93);
+assert.deepEqual(monthResult.body.files[0].dates, monthDays);
+assert.deepEqual(monthDays.map(date => imports.dashboard(date).body.daily.income), monthDays.map((_, index) => 200 + 4 * index));
+assert.equal(imports.monthView(monthDays.at(-1)).body.stores[0].month_cum, 8060);
+imports.sqlite.close();
+
 const pair=makeHarness(candidate);
 const add=pair.sqlite.prepare("INSERT INTO records(store_id,date,platform,income,orders) SELECT id,?,?,?,? FROM stores WHERE code=?");
 for(const [store,date,income] of [['rt','2026-10-31',100],['rt','2026-11-01',120],['jz','2026-10-31',300],['jz','2026-11-01',240],['wj','2026-11-01',0]]) {
@@ -234,4 +357,4 @@ assert.equal(alerts.weekday_coverage.find(s=>s.name==='金盏店').assessed,fals
 pair.sqlite.close();
 original.sqlite.close();
 revised.sqlite.close();
-console.log('通过：基线校验、导入预览及版本冲突、缺报与零营业、历史截止、跨月和分店环比、业绩通晒取数与事务回滚。');
+console.log('通过：单日、已有 1–18 日后补 26–27 日、跨月非连续日期及整月导入，已有记录与缺报日期核对，日期和门店校验、预览冲突及事务回滚，跨月对比与通晒取数。');

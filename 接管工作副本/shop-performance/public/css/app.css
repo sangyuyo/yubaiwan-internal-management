@@ -91,6 +91,11 @@ body {
 }
 
 .top-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.date-nav {
+  display: flex;
+  align-items: stretch;
+  flex-shrink: 0;
+}
 .date-input {
   height: 32px;
   padding: 0 10px;
@@ -136,6 +141,28 @@ body {
   box-shadow: var(--shadow-sm);
   text-decoration: none;
 }
+.date-nav .date-input {
+  min-width: 0;
+  border-radius: 0;
+}
+.date-nav .btn {
+  gap: 5px;
+  padding-inline: 10px;
+  box-shadow: none;
+}
+.date-nav .btn:first-child {
+  border-inline-end: 0;
+  border-radius: var(--r-sm) 0 0 var(--r-sm);
+}
+.date-nav .btn:last-child {
+  border-inline-start: 0;
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+}
+.date-nav .btn span {
+  font-size: 18px;
+  line-height: 1;
+}
+.date-nav :focus-visible { position: relative; z-index: 1; }
 .btn:active { transform: scale(.985); }
 .btn:disabled { opacity: .5; cursor: not-allowed; transform: none; }
 .btn.brand {
@@ -806,7 +833,7 @@ body {
 .month-tbl td.up { color: var(--accent); font-weight: 600; }
 .month-tbl td.down { color: var(--brand); font-weight: 600; }
 .month-tbl td.na { color: var(--ink-300); }
-.month-tbl td.today { outline: 2px solid var(--gold); outline-offset: -2px; border-radius: 4px; }
+.month-tbl .today { outline: 2px solid var(--gold); outline-offset: -2px; border-radius: 4px; }
 .month-tbl tr.sum td, .month-tbl tr.sum th {
   background: var(--surface-2);
   font-weight: 700;
@@ -1364,7 +1391,7 @@ body {
   .split { grid-template-columns: 1fr; }
   .contrib-row { grid-template-columns: 68px 1fr 64px; }
   .month-tbl th, .month-tbl td { padding: 6px 4px; }
-  .top-actions { width: 100%; justify-content: flex-start; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
+  .top-actions { width: 100%; justify-content: flex-start; }
   .who { display: none; }
   .login-card { padding: var(--sp-7) var(--sp-5) var(--sp-6); }
   .chart-wrap { overflow-x: auto; }
@@ -1377,4 +1404,10 @@ body {
   .fc-cells { grid-template-columns: 1fr 1fr; }
   .an-row { grid-template-columns: 38px 1fr auto; }
   .an-note { grid-column: 1 / -1; }
+}
+
+@media (max-width: 640px) {
+  .date-nav { flex-basis: 100%; }
+  .date-nav .date-input { flex: 1; height: 44px; }
+  .date-nav .btn { min-height: 44px; }
 }

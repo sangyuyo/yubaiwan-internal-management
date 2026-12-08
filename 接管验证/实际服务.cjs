@@ -84,8 +84,7 @@ async function request(origin, endpoint, options = {}) {
   return { body: await response.json(), cookies: response.headers.getSetCookie() };
 }
 
-function reportBytes(day, adjustment = 0) {
-  const XLSX = require(path.join(runtime['shop-performance'], 'node_modules', 'xlsx'));
+function reportRows(day, adjustment = 0) {
   const rows = Array.from({ length: 6 }, () => Array(70).fill(''));
   rows[1][0] = '营业日期【' + day.replaceAll('-', '/') + '】';
   rows[2][1] = '门店名称';
@@ -103,9 +102,18 @@ function reportBytes(day, adjustment = 0) {
   });
   row[8] = 200 + adjustment * 4;
   row.splice(64, 6, 16 + adjustment, 4, 40 + adjustment, 60 + adjustment, 80 + adjustment, row[8]);
+  return rows;
+}
+
+function workbookBytes(rows) {
+  const XLSX = require(path.join(runtime['shop-performance'], 'node_modules', 'xlsx'));
   const book = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), '测试日报');
   return XLSX.write(book, { type: 'buffer', bookType: 'xlsx' });
+}
+
+function reportBytes(day, adjustment = 0) {
+  return workbookBytes(reportRows(day, adjustment));
 }
 
 function uploadForm(name, bytes) {
@@ -235,7 +243,38 @@ async function run() {
   const example=cases[1].dashboard.daily.drivers.find(r=>r.channel==='美团');
   assert(example.components && example.week.length===7);
   assert.equal(cases[1].dashboard.daily.dining[0].current.groupon,4);
+
+  const summary = reportRows('2026-11-26');
+  summary[1][0] = '营业日期【2026/11/26-2026/11/27】';
+  const rejected = await request(candidate, '/api/upload?mode=preview', {
+    cookie: shared, form: uploadForm('期间汇总', workbookBytes(summary)), expected: 422,
+  });
+  assert.match(rejected.body.error, /2026-11-26 至 2026-11-27.*区间合计/);
+
+  const monthDays = Array.from({ length: 31 }, (_, index) => `2026-12-${String(index + 1).padStart(2, '0')}`);
+  const monthRows = reportRows(monthDays[0]).slice(0, 5);
+  monthRows[1][0] = '营业日期【2026/12/1-2026/12/31】';
+  monthRows.forEach((row, index) => row.unshift(index === 2 ? '营业日期' : ''));
+  for (const [index, date] of monthDays.entries()) {
+    const excelDate = { t: 'n', v: Date.parse(date) / 86400000 + 25569, z: 'm/d/yy' };
+    monthRows.push([excelDate, ...reportRows(date, index)[5]]);
+  }
+  const monthBytes = workbookBytes(monthRows);
+  const monthPreview = await request(candidate, '/api/upload?mode=preview', {
+    cookie: shared, form: uploadForm('整月逐日明细', monthBytes),
+  });
+  const monthFile = monthPreview.body.files[0];
+  assert.deepEqual(monthFile.dates, monthDays);
+  assert.equal(monthFile.reports.at(-1).amounts[0].after, 320);
+  const monthForm = uploadForm('整月逐日明细', monthBytes);
+  monthForm.append('confirmations', JSON.stringify([monthFile.token]));
+  const monthImport = await request(candidate, '/api/upload?mode=confirm', { cookie: shared, form: monthForm });
+  assert.equal(monthImport.body.total_inserted, 93);
+  const december = await request(candidate, '/api/month-view?month=2026-12&asof=2026-12-31', { cookie: shared });
+  assert.equal(december.body.stores[0].month_cum, 8060);
+
   const checks = ['四应用真实依赖及健康接口', '工作台登录与单店权限', 'QSC 填报和匿名卫生公示', '真实 XLSX 上传、同日覆盖、失败批次续跑及通晒取数一致'];
+  checks.push('真实 XLSX 两天区间汇总给出明确原因，31 天逐日明细经预览、确认后按营业日写入');
   if (input.qscCandidate) checks.push('QSC 草稿照片归属、已提交照片保留、退出共享登录后的本地会话拒绝均通过');
   return { checks, fixture: { ...cases[1], day } };
 }

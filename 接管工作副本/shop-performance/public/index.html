@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#F7F5F1">
 <title>于百万 · 数据追踪</title>
 <link rel="stylesheet" href="/css/base.css">
-<link rel="stylesheet" href="/css/app.css?v=poster-pilot-2">
+<link rel="stylesheet" href="/css/app.css?v=date-nav-1">
 <script src="/vendor/html2canvas.min.js"></script>
 </head>
 <body>
@@ -39,8 +39,12 @@
       </div>
     </div>
     <div class="top-actions">
+      <div class="date-nav" role="group" aria-label="营业日期切换">
+        <button type="button" class="btn" data-day-step="-1"><span aria-hidden="true">‹</span>上一日</button>
+        <input type="date" class="date-input" id="dateInput" aria-label="营业日期">
+        <button type="button" class="btn" data-day-step="1">下一日<span aria-hidden="true">›</span></button>
+      </div>
       <a class="btn" href="https://sangyu.work/">← 工作台</a>
-      <input type="date" class="date-input" id="dateInput">
       <button class="btn" id="uploadBtn">导入报表</button>
       <button class="btn brand" id="posterBtn">通晒海报</button>
       <span class="who" id="whoami"></span>
@@ -53,7 +57,7 @@
   <div class="banner" id="banner"></div>
 
   <div class="drop" id="drop">
-    <p>选择美团管家「综合营业统计」导出的 Excel 报表</p>
+    <p>选择美团管家「综合营业统计」报表。可上传含逐日明细的文件，也可一次选择多份单日报表。</p>
     <input type="file" id="fileInput" accept=".xlsx,.xls" multiple>
     <div id="importResult" aria-live="polite"></div>
     <details id="importHistory"><summary>查看当日导入记录</summary><div id="importRows"></div></details>
@@ -141,8 +145,7 @@
 
   <!-- 月度复盘 -->
   <div class="month">
-    <h2>月度复盘表（逐日积累 · 全店营业收入）</h2>
-    <label class="month-toggle"><input type="checkbox" id="fullMonth"> 展开全月</label>
+    <h2>月度复盘表（全店营业收入）<small id="reviewMonth"></small></h2>
     <div class="tbl-wrap"><table class="month-tbl" id="monthTbl"></table></div>
   </div>
 
@@ -156,7 +159,7 @@
 
 <dialog id="storeDialog"><form id="storeForm"><h3 id="noteHeading"></h3><label>经营备注<textarea id="dayNote" maxlength="400" rows="4"></textarea></label><label id="closureOption"><input type="checkbox" id="isClosed"> 当日休业</label><p id="noteFeedback" role="status"></p><div><button class="btn" type="button" id="cancelNote">取消</button> <button class="btn brand">保存</button></div></form></dialog>
 <div id="poster"></div>
-<script src="/dashboard-tools.js" defer></script>
+<script src="/dashboard-tools.js?v=20261128-2" defer></script>
 
 <script>
 /* ============================================================================
@@ -932,22 +935,26 @@ function renderChannel(d) {
    月度复盘表
    ========================================================================== */
 async function loadMonth() {
-  const month = curDate.slice(0, 7);
-  const d = await api('api/month-view?month=' + month + '&asof=' + curDate);
+  const date = curDate;
+  const month = date.slice(0, 7);
+  const d = await api('api/month-view?month=' + month);
+  if (date !== curDate) return;
   const tbl = $('#monthTbl');
+  $('#reviewMonth').textContent = ' · ' + month;
   let html = '<tr><th class="rank">排名</th><th class="store">门店</th>';
-  const cut = Number(curDate.slice(8));
-  const short = matchMedia('(max-width:640px)').matches && !document.getElementById('fullMonth')?.checked;
-  const first = short ? Math.max(1,cut-6) : 1, last = short ? cut : d.days_in_month;
-  for (let i = first; i <= last; i++) html += `<th>${i}</th>`;
-  html += '<th>月累计</th><th>月目标</th><th>应达</th><th>缺口</th><th>完成率</th></tr>';
+  const selectedDay = Number(date.slice(8));
+  for (let day = 1; day <= d.days_in_month; day++) {
+    html += `<th${day === selectedDay ? ' class="today" aria-current="date"' : ''}>${day}</th>`;
+  }
+  const hasReports = d.stores.some(store => store.days.some(day => day.income != null));
+  const progressLabel = hasReports ? `应达（至${d.progress_days}日）` : '应达';
+  html += `<th>本月已报累计</th><th>月目标</th><th>${progressLabel}</th><th>缺口</th><th>完成率</th></tr>`;
 
-  const todayDay = Number(curDate.slice(8, 10));
   const lastRank = d.stores.length;
   for (const s of d.stores) {
     const rankCls = s.rank === 1 ? 'r1' : (lastRank > 1 && s.rank === lastRank ? 'rx' : '');
     html += `<tr><td class="rankc ${rankCls}">${s.rank || '--'}</td><th class="store">${esc(s.store_name)}</th>`;
-    for (const day of s.days.slice(first-1,last)) {
+    for (const day of s.days) {
       let cls = 'na', txt = '·';
       if (day.income != null) {
         const dailyT = s.target_amount > 0 ? s.target_amount / d.days_in_month : 0;
@@ -955,33 +962,39 @@ async function loadMonth() {
         cls = r >= 1 ? 'up' : 'down';
         txt = Math.round(day.income);
       }
-      if (day.day === todayDay && day.income != null) cls += ' today';
+      if (day.day === selectedDay) cls += ' today';
       html += `<td class="${cls} dcell">${txt}</td>`;
     }
     const rateCls = s.cum_rate != null && s.cum_rate >= 100 ? 'up' : 'down';
-    const gp = s.gap_progress;
+    const gp = hasReports ? s.gap_progress : null;
     const gpCls = gp == null ? 'na' : (gp >= 0 ? 'down' : 'up');
     html += `<td>¥${fmtWan(s.month_cum)}</td>
              <td>${s.target_amount > 0 ? fmtWan(s.target_amount) : '--'}</td>
-             <td>${s.progress_target > 0 ? '¥' + fmtWan(s.progress_target) : '--'}</td>
+             <td>${hasReports && s.progress_target > 0 ? '¥' + fmtWan(s.progress_target) : '--'}</td>
              <td class="${gpCls}">${gp == null ? '--' : (gp >= 0 ? '−¥' + fmtWan(gp) : '+¥' + fmtWan(-gp))}</td>
              <td class="${s.cum_rate == null ? 'na' : rateCls}">${s.cum_rate == null ? '--' : s.cum_rate + '%'}</td></tr>`;
   }
 
   html += '<tr class="sum"><td class="rankc"></td><th class="store">全店合计</th>';
   let allCum = 0, allT = 0, allProg = 0;
-  for (let i = first; i <= last; i++) {
+  for (let i = 1; i <= d.days_in_month; i++) {
     let sv = 0, has = false;
     for (const st of d.stores) { const v = st.days[i - 1]; if (v.income != null) { sv += v.income; has = true; } }
-    html += `<td class="dcell">${has ? Math.round(sv) : '·'}</td>`;
+    html += `<td class="dcell${i === selectedDay ? ' today' : ''}">${has ? Math.round(sv) : '·'}</td>`;
   }
   for (const st of d.stores) { allCum += st.month_cum; allT += st.target_amount; allProg += (st.target_amount > 0 ? st.progress_target : 0); }
   const allRate = allT > 0 ? Math.round(d.totals.month_cum / allT * 1000) / 10 : null;
   const allGap = d.totals.gap_progress;
-  html += `<td>¥${fmtWan(allCum)}</td><td>${fmtWan(allT)}</td><td>¥${fmtWan(allProg)}</td>
-           <td class="${allProg > 0 ? (allGap >= 0 ? 'down' : 'up') : ''}">${allProg > 0 ? (allGap >= 0 ? '−¥' + fmtWan(allGap) : '+¥' + fmtWan(-allGap)) : '--'}</td>
+  html += `<td>¥${fmtWan(allCum)}</td><td>${fmtWan(allT)}</td><td>${hasReports ? '¥' + fmtWan(allProg) : '--'}</td>
+           <td class="${hasReports && allProg > 0 ? (allGap >= 0 ? 'down' : 'up') : ''}">${hasReports && allProg > 0 ? (allGap >= 0 ? '−¥' + fmtWan(allGap) : '+¥' + fmtWan(-allGap)) : '--'}</td>
            <td>${allRate == null ? '--' : allRate + '%'}</td></tr>`;
   tbl.innerHTML = html;
+  if (matchMedia('(max-width:640px)').matches) {
+    const wrap = tbl.parentElement;
+    const selected = tbl.querySelector('th[aria-current="date"]');
+    wrap.scrollLeft = selected.getBoundingClientRect().left - tbl.getBoundingClientRect().left
+      - (wrap.clientWidth - selected.offsetWidth) / 2;
+  }
 }
 
 /* ============================================================================
@@ -1052,8 +1065,19 @@ $('#logoutBtn').addEventListener('click', async () => {
   showLogin();
 });
 
-$('#dateInput').addEventListener('change', () => {
-  location.assign('/?date='+encodeURIComponent($('#dateInput').value || todayStr()));
+const dateInput = $('#dateInput');
+function goToDate(date) {
+  location.assign('/?date=' + encodeURIComponent(date));
+}
+dateInput.addEventListener('change', () => goToDate(dateInput.value || todayStr()));
+document.querySelectorAll('[data-day-step]').forEach(button => {
+  button.addEventListener('click', () => {
+    // 日期输入的时间戳以 UTC 零点为准，步进与本地时区无关。
+    const selected = dateInput.value || curDate || todayStr();
+    const shifted = new Date(Date.parse(selected) + Number(button.dataset.dayStep) * 86400000);
+    const year = shifted.getUTCFullYear();
+    if (year >= 1 && year <= 9999) goToDate(shifted.toISOString().slice(0, 10));
+  });
 });
 
 
@@ -1426,7 +1450,6 @@ $('#posterBtn').addEventListener('click', () => {
 if (location.hostname === 'data-staging.sangyu.work') {
   document.querySelectorAll('a[href="https://sangyu.work/"]').forEach(a => {a.href = 'https://staging.sangyu.work/';});
 }
-$('#fullMonth').onchange=loadMonth;
 window.addEventListener('DOMContentLoaded', () => load().catch(e=>showBanner(e.message,true)));
 </script>
 </body>

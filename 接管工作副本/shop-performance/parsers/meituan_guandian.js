@@ -1,6 +1,6 @@
 // 美团管家「综合营业统计」报表解析器 v1
 // 模板识别：表头第3行含"门店名称"，第4行含"美团外卖/淘宝闪购/京东秒送"渠道分组
-// 产出：按门店×渠道的结构化数据（全字段保留，通晒口径后续按需取用）
+// 产出：按营业日、门店和渠道的结构化数据
 const XLSX = require('xlsx');
 
 // 门店名称 → 系统门店编码 映射表（含变体/历史名）
@@ -56,54 +56,61 @@ function matchStore(storeName) {
   return null;
 }
 
-// 从标题行提取营业日期："营业日期【2026/10/27-2026/10/27】" → "2026-10-27"
-function extractDate(titleRow) {
-  const s = String(titleRow[0] || '');
-  const m = s.match(/营业日期【\s*(\d{4})\/(\d{1,2})\/(\d{1,2})/);
-  if (m) {
-    const d = `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}`;
-    const parsed = new Date(d + 'T00:00:00Z');
-    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0,10) !== d) return null;
-    const period = s.match(/营业日期【([^】]+)】/);
-    const dates = period?.[1].match(/\d{4}\/\d{1,2}\/\d{1,2}/g) || [];
-    if (!dates.length || dates.some(value => value.split('/').map(Number).join('/') !== [m[1],m[2],m[3]].map(Number).join('/'))) return null;
-    return d;
-  }
-  return null;
+function businessDate(value) {
+  const match = String(value ?? '').trim().match(/^(\d{4})([/-])(\d{1,2})\2(\d{1,2})$/);
+  if (!match) return null;
+  const date = `${match[1]}-${match[3].padStart(2, '0')}-${match[4].padStart(2, '0')}`;
+  const parsed = new Date(date + 'T00:00:00Z');
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date ? date : null;
 }
 
-// 主入口：解析文件 → { template, date, stores: [...] }
-function parseGuandian(filePath) {
-  const wb = XLSX.readFile(filePath);
-  const ws = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' });
+function extractPeriod(titleRow) {
+  const period = titleRow.join(' ').match(/营业日期【([^】]+)】/)?.[1];
+  const dates = period?.match(/^\s*(\d{4}[/-]\d{1,2}[/-]\d{1,2})(?:\s*[-–—~～至]\s*(\d{4}[/-]\d{1,2}[/-]\d{1,2}))?\s*$/);
+  if (!dates) return null;
+  const start = businessDate(dates[1]);
+  const end = businessDate(dates[2] ?? dates[1]);
+  return start && end && start <= end ? { start, end } : null;
+}
 
-  // 模板识别：第3行(索引2)需含"门店名称"与"营业额(元)"；第4行(索引3)需含渠道
-  const h3 = rows[2] || [], h4 = rows[3] || [];
-  if (!h3.includes('门店名称') || !h3.includes('营业额(元)')) {
-    return { ok: false, error: '不是美团管家综合营业统计模板（缺少表头特征）' };
-  }
-  const channelOk = CHANNEL_DEFS.every(c => h4.includes(c.name));
-  if (!channelOk) {
-    return { ok: false, error: '渠道表头缺失（需要 店内销售/美团外卖/淘宝闪购/京东秒送）' };
-  }
+function parseSheet(rows, storesByDate) {
+  const h3 = rows[2], h4 = rows[3] || [];
 
   // 定位每个渠道的起始列（在 h4 中找渠道名）
   const channelStart = {};
   for (const c of CHANNEL_DEFS) {
     const idx = h4.indexOf(c.name);
-    if (idx === -1) return { ok: false, error: `找不到渠道列: ${c.name}` };
+    if (idx === -1) return `渠道表头缺失（找不到${c.name}）`;
     channelStart[c.key] = idx;
   }
 
-  const date = extractDate(rows[1] || []);
-  if (!date) return { ok: false, error: '无法从标题行解析营业日期' };
+  const period = extractPeriod(rows[1] || []);
+  if (!period) return '报表标题中的营业日期无效，请核对源表';
+  const dateCol = h3.findIndex(header => ['营业日期', '统计日期', '日期'].includes(header));
+  if (dateCol === -1 && period.start !== period.end) {
+    return `${period.start} 至 ${period.end} 的报表只有区间合计，缺少各门店的逐日明细。请上传含营业日期列的明细报表，或一次选择多份单日报表。`;
+  }
+  const storeCol = h3.indexOf('门店名称');
+  const cityCol = Math.max(0, h3.indexOf('城市'));
+  const turnoverCol = h3.indexOf('营业额(元)');
+  const totalColumns = ['营业额(元)', '优惠金额(元)', '营业收入(元)', '到手率', '订单量', '用餐人数']
+    .map((header, offset) => {
+      const col = h3.indexOf(header);
+      return col === -1 ? turnoverCol + offset : col;
+    });
+  const numeric = value => /^-?(?:\d+\.?\d*|\.\d+)$/.test(String(value ?? '').replace(/[,￥¥\s]/g, ''));
 
-  const stores = [];
   for (let i = 5; i < rows.length; i++) {
     const r = rows[i];
-    const storeName = String(r[1] || '').trim();
-    if (!storeName || storeName === '合计' || r[0] === '合计') continue;
+    const storeName = String(r[storeCol] || '').trim();
+    if (!storeName || ['合计', '小计'].includes(storeName) || ['合计', '小计'].includes(r[cityCol])) continue;
+
+    const date = dateCol === -1 ? period.start : businessDate(r[dateCol]);
+    if (!date || date < period.start || date > period.end) {
+      return `第 ${i + 1} 行（${storeName}）的营业日期为空、无效或超出报表日期范围`;
+    }
+    if (!storesByDate.has(date)) storesByDate.set(date, []);
+    const stores = storesByDate.get(date);
 
     const storeCode = matchStore(storeName);
     if (!storeCode) {
@@ -111,22 +118,21 @@ function parseGuandian(filePath) {
       continue;
     }
 
-    const numeric = value => /^-?(?:\d+\.?\d*|\.\d+)$/.test(String(value ?? '').replace(/[,￥¥\s]/g, ''));
-    if (!numeric(r[8])) return {ok:false, error:storeName + '：全店营业收入为空或无效'};
+    const [turnover, discount, income, arrivalRate, orders, diners] = totalColumns.map(col => r[col]);
+    if (!numeric(income)) return `${date} ${storeName}：全店营业收入为空或无效`;
     const channels = {};
     for (const c of CHANNEL_DEFS) {
       const base = channelStart[c.key];
       if (![0, 1, 3].every(offset => numeric(r[base + offset])) || !Number.isInteger(num(r[base + 3])) || num(r[base + 3]) < 0) {
-        return {ok:false, error:storeName + '：' + c.name + '的营业额、收入或单量无效，请核对零营业渠道'};
+        return `${date} ${storeName}：${c.name}的营业额、收入或单量无效，请核对零营业渠道`;
       }
       const ch = {};
       CHANNEL_METRICS.forEach((m, j) => { ch[m] = num(r[base + j]); });
       channels[c.key] = ch;
     }
-    // 门店总计（主列）：营业额C7 优惠金额C8 营业收入C9 到手率C10 订单量C11 用餐人数C12（1基）→ 索引6..11
     const total = {
-      turnover: num(r[6]), income: num(r[8]), discount: num(r[7]),
-      arrival_rate: num(r[9]), orders: num(r[10]), diners: num(r[11]),
+      turnover: num(turnover), income: num(income), discount: num(discount),
+      arrival_rate: num(arrivalRate), orders: num(orders), diners: num(diners),
     };
     // 营业收入构成（结账方式）：微信扫码 / 团购 / 外卖三平台 / 小计
     // 列定位：以"扫码支付"（h4=R3 分组头）为起点，在指标行 r4=rows[4] 内扫描列头，
@@ -162,7 +168,25 @@ function parseGuandian(filePath) {
     });
   }
 
-  return { ok: true, template: 'meituan_guandian_v1', date, stores };
+}
+
+function parseGuandian(filePath) {
+  const wb = XLSX.readFile(filePath, { dateNF: 'yyyy-mm-dd' });
+  const storesByDate = new Map();
+  let hasReport = false;
+  for (const name of wb.SheetNames) {
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: false, defval: '', dateNF: 'yyyy-mm-dd' });
+    const headers = rows[2] || [];
+    if (!headers.includes('门店名称') || !headers.includes('营业额(元)')) continue;
+    hasReport = true;
+    const error = parseSheet(rows, storesByDate);
+    if (error) return { ok: false, error: wb.SheetNames.length > 1 ? `工作表「${name}」· ${error}` : error };
+  }
+  if (!hasReport) return { ok: false, error: '不是美团管家综合营业统计模板（缺少表头特征）' };
+  if (!storesByDate.size) return { ok: false, error: '报表中没有可导入的门店明细' };
+
+  const reports = [...storesByDate.keys()].sort().map(date => ({ date, stores: storesByDate.get(date) }));
+  return { ok: true, reports };
 }
 
 module.exports = { parseGuandian, matchStore };

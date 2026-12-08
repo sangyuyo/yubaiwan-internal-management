@@ -170,6 +170,16 @@ async function sendReports(mode,files,confirmations){
   if(!response.ok)throw Error(result.failed?.map(r=>r.file+' · '+r.error).join('；')||result.error||'导入失败');
   return result;
 }
+function reportAmounts(amounts){
+  return amounts.map(a=>esc(a.name)+'　'+(a.before==null?'新增':fmt(a.before)+' →')+' '+fmt(a.after)+' 元').join('<br>');
+}
+function reportPreview(file){
+  const warnings=file.warnings.map(w=>'<br>'+esc(w)).join('');
+  if(!file.reports)return '<p><b>'+esc(file.file)+' · '+esc(file.date)+'</b><br>'+reportAmounts(file.amounts)+warnings+'</p>';
+  const dates=file.dates;
+  return '<details><summary>'+esc(file.file)+' · '+esc(dates[0])+' 至 '+esc(dates.at(-1))+' · '+dates.length+' 个营业日</summary>'+
+    file.reports.map(day=>'<p><b>'+esc(day.date)+'</b><br>'+reportAmounts(day.amounts)+'</p>').join('')+warnings+'</details>';
+}
 let previewRequest=0;
 $('#fileInput').onchange=async e=>{
   const field=e.target, files=Array.from(field.files), box=$('#importResult'), key=++previewRequest;
@@ -178,17 +188,17 @@ $('#fileInput').onchange=async e=>{
   try{
     const preview=await sendReports('preview',files);
     if(key!==previewRequest)return;
-    box.innerHTML=preview.files.map(f=>'<p><b>'+esc(f.file)+' · '+esc(f.date)+'</b><br>'+
-      f.amounts.map(a=>esc(a.name)+'　'+(a.before==null?'新增':fmt(a.before)+' →')+' '+fmt(a.after)+' 元').join('<br>')+
-      f.warnings.map(w=>'<br>'+esc(w)).join('')+'</p>').join('')+
+    box.innerHTML=preview.files.map(reportPreview).join('')+
       preview.failed.map(f=>'<p>'+esc(f.file)+' · '+esc(f.error)+'</p>').join('')+
       '<button class="btn brand" id="confirmImport">确认导入 '+preview.files.length+' 个文件</button>';
     $('#confirmImport').onclick=async event=>{
       const button=event.currentTarget;button.disabled=true;field.disabled=true;
       try{
         const r=await sendReports('confirm',preview.files.map(f=>files[f.index]),preview.files.map(f=>f.token));
-        box.textContent='已导入 '+r.files.length+' 个文件。'+r.failed.map(f=>f.file+' · '+f.error).join('；');
-        field.value='';curDate=r.files[0].date;
+        const dates=new Set(r.files.flatMap(f=>f.dates||[f.date]));
+        curDate=[...dates].sort().at(-1);
+        box.textContent='已导入 '+r.files.length+' 个文件，覆盖 '+dates.size+' 个营业日。已切换到 '+curDate+'。'+r.failed.map(f=>f.file+' · '+f.error).join('；');
+        field.value='';
         history.replaceState(null,'','/?date='+curDate);
         await load();if($('#importHistory').open)await importHistory();
       }catch(error){box.textContent=error.message+'。请重新选择文件。';field.value='';}

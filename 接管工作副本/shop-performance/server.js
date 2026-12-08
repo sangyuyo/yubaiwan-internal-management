@@ -1200,17 +1200,24 @@ app.post('/api/upload', requireAuth, upload.any(), (req, res) => {
   }
   const snapshot = db.prepare(`SELECT r.platform,r.income,r.orders,r.dine_in_income,r.raw_json,r.uploaded_at
     FROM records r WHERE store_id=? AND date=? ORDER BY platform`);
+  const lastImport = db.prepare('SELECT max(id) AS id FROM report_imports WHERE store_id=? AND date=?');
+  const closedDay = db.prepare('SELECT closed FROM report_days WHERE store_id=? AND date=?');
   function inspect(date, stores) {
     const amounts = [], revision = [];
     for (const {store,storeId} of stores) {
       const rows = snapshot.all(storeId,date);
-      const last = db.prepare('SELECT max(id) AS id FROM report_imports WHERE store_id=? AND date=?').get(storeId,date);
-      const closed = db.prepare('SELECT closed FROM report_days WHERE store_id=? AND date=?').get(storeId,date)?.closed;
-      if (closed) throw new Error(store.store_name+'已标记休业，请先核对营业状态');
+      const last = lastImport.get(storeId,date);
+      if (closedDay.get(storeId,date)?.closed) throw new Error(`${date} ${store.store_name}已标记休业，请先核对营业状态`);
       amounts.push({name:store.store_name,before:rows.length ? sumRecords(rows).revenue : null,after:store.total.income});
       revision.push([store,rows,last.id]);
     }
     return {amounts,token:crypto.createHash('sha256').update(JSON.stringify([date,revision])).digest('hex')};
+  }
+  function inspectFile(reports) {
+    const days = reports.map(({ date, stores }) => ({ date, ...inspect(date, stores) }));
+    const token = days.length === 1 ? days[0].token : crypto.createHash('sha256')
+      .update(JSON.stringify(days.map(day => day.token))).digest('hex');
+    return { days, token };
   }
   const upsert = db.prepare(`
     INSERT INTO records (store_id, platform, date, turnover, income, discount, orders, avg_pre, avg_post,
@@ -1224,30 +1231,60 @@ app.post('/api/upload', requireAuth, upload.any(), (req, res) => {
       raw_json=excluded.raw_json, uploaded_at=datetime('now','localtime')
   `);
 
-  const writeReport = db.transaction((date, stores, filename, token) => {
-    const state = inspect(date,stores);
+  const logImport = db.prepare('INSERT INTO report_imports(store_id,date,filename,username,before_income,after_income) VALUES(?,?,?,?,?,?)');
+  const writeReport = db.transaction((reports, filename, token) => {
+    const state = inspectFile(reports);
     if (mode === 'confirm' && state.token !== token) throw new Error('数据已发生变化，请重新预览后确认');
     let inserted = 0;
-    for (const [index, {store,storeId}] of stores.entries()) {
-      db.prepare('INSERT INTO report_imports(store_id,date,filename,username,before_income,after_income) VALUES(?,?,?,?,?,?)').run(storeId,date,filename,req.user.username || '',state.amounts[index].before,store.total.income);
-      const dineIn = store.channels.dine_in || {};
-      const groupon = store.pay?.groupon || 0;
-      const raw = JSON.stringify(store);
-      for (const platform of ['meituan', 'taobao_flash', 'jd']) {
-        const channel = store.channels[platform];
-        // 堂食和团购只写入美团行，汇总时按门店和日期计一次。
-        const includeDineIn = platform === 'meituan';
-        upsert.run(storeId, platform, date, channel.turnover, channel.income, channel.discount,
-          channel.orders, channel.avg_pre, channel.avg_post, includeDineIn ? dineIn.turnover : 0,
-          includeDineIn ? dineIn.income : 0, includeDineIn ? dineIn.orders : 0,
-          includeDineIn ? groupon : 0, raw);
-        inserted++;
+    for (const [dayIndex, {date, stores}] of reports.entries()) {
+      for (const [index, {store,storeId}] of stores.entries()) {
+        logImport.run(storeId, date, filename, req.user.username || '', state.days[dayIndex].amounts[index].before, store.total.income);
+        const dineIn = store.channels.dine_in || {};
+        const groupon = store.pay?.groupon || 0;
+        const raw = JSON.stringify(store);
+        for (const platform of ['meituan', 'taobao_flash', 'jd']) {
+          const channel = store.channels[platform];
+          // 堂食和团购只写入美团行，汇总时按门店和日期计一次。
+          const includeDineIn = platform === 'meituan';
+          upsert.run(storeId, platform, date, channel.turnover, channel.income, channel.discount,
+            channel.orders, channel.avg_pre, channel.avg_post, includeDineIn ? dineIn.turnover : 0,
+            includeDineIn ? dineIn.income : 0, includeDineIn ? dineIn.orders : 0,
+            includeDineIn ? groupon : 0, raw);
+          inserted++;
+        }
       }
     }
     return inserted;
   });
 
   const storeIdByCode = Object.fromEntries(db.prepare('SELECT code, id FROM stores').all().map(r => [r.code, r.id]));
+  function authorizeReport({ date, stores }, batchKeys, multipleDates) {
+    const allowed = [], warnings = [];
+    const seen = new Set();
+    const dateLabel = multipleDates ? date + ' · ' : '';
+    for (const store of stores) {
+      if (!store.store_code) { warnings.push(dateLabel + '未匹配门店: ' + store.store_name); continue; }
+      const storeId = storeIdByCode[store.store_code];
+      if (!storeId) { warnings.push(dateLabel + '未知门店编码: ' + store.store_code); continue; }
+      // 门店账号仅能上传本店数据。任意一天未通过校验时，整份文件失败。
+      if (req.user.role !== 'super_admin' && req.user.store_id !== storeId) {
+        throw new Error(`${dateLabel}报表包含非本店数据（${store.store_name}），禁止上传`);
+      }
+      if (seen.has(storeId)) throw new Error(`${dateLabel}同一文件中门店和日期重复（${store.store_name}）`);
+      if (store.check.income_delta > 0.05 || store.check.pay_delta > 0.05) {
+        throw new Error(dateLabel + store.store_name + '的渠道收入或支付小计与全店不符，请核对源表');
+      }
+      if (mode !== 'direct' && batchKeys.has(`${date}-${storeId}`)) {
+        throw new Error(dateLabel + '同一批次中存在重复的门店和日期，请选定一个文件');
+      }
+      if (!store.pay) warnings.push(dateLabel + store.store_name + '缺少支付小计，团购数据待核对');
+      seen.add(storeId);
+      allowed.push({ store, storeId });
+    }
+    if (!allowed.length) throw new Error(dateLabel + '没有可导入的已匹配门店');
+    return { date, stores: allowed, warnings };
+  }
+
   const done = [], failed = [];
   let totalInserted = 0;
 
@@ -1265,54 +1302,48 @@ app.post('/api/upload', requireAuth, upload.any(), (req, res) => {
       failed.push({ file: file.originalname, error: parsed.error });
       continue;
     }
-    const { date, stores } = parsed;
-    const authorizedStores = [], warnings = [];
-    let forbidden = null;
-
-    for (const st of stores) {
-      if (!st.store_code) { warnings.push('未匹配门店: ' + st.store_name); continue; }
-      if (!storeIdByCode[st.store_code]) { warnings.push('未知门店编码: ' + st.store_code); continue; }
-      const sid = storeIdByCode[st.store_code];
-      // 权限：manager/employee 仅本店，整份文件拒绝，不留半份数据
-      if (req.user.role !== 'super_admin' && req.user.store_id !== sid) {
-        forbidden = `报表包含非本店数据（${st.store_name}），禁止上传`;
-        break;
-      }
-      if (authorizedStores.some(item => item.storeId === sid)) { forbidden='同一文件中门店重复'; break; }
-      if (st.check.income_delta > 0.05 || st.check.pay_delta > 0.05) {
-        forbidden=st.store_name+'的渠道收入或支付小计与全店不符，请核对源表'; break;
-      }
-      if (!st.pay) warnings.push(st.store_name+'缺少支付小计，团购数据待核对');
-      authorizedStores.push({ store: st, storeId: sid });
+    const multipleDates = parsed.reports.length > 1;
+    let reports;
+    try {
+      reports = parsed.reports.map(report => authorizeReport(report, batchKeys, multipleDates));
+    } catch (error) {
+      failed.push({ file: file.originalname, error: error.message });
+      continue;
     }
-
-    if (!authorizedStores.length && !forbidden) forbidden='没有可导入的已匹配门店';
-    if (mode !== 'direct' && authorizedStores.some(item=>batchKeys.has(date+'-'+item.storeId))) forbidden='同一批次中存在重复的门店和日期，请选定一个文件';
-    if (forbidden) { failed.push({ file: file.originalname, error: forbidden }); continue; }
-
-    const imported = authorizedStores.map(({ store }) => ({
-      store_code: store.store_code,
-      store_name: store.store_name,
-      dine_in_orders: store.channels.dine_in?.orders
-    }));
-    let inserted;
+    const dates = reports.map(report => report.date);
+    const result = {
+      file: file.originalname,
+      date: dates[0],
+      ...(multipleDates ? { dates } : {}),
+      imported: reports.flatMap(({date, stores}) => stores.map(({store}) => ({
+        ...(multipleDates ? { date } : {}),
+        store_code: store.store_code,
+        store_name: store.store_name,
+        dine_in_orders: store.channels.dine_in?.orders,
+      }))),
+      warnings: reports.flatMap(report => report.warnings),
+    };
     try {
       if (mode === 'preview') {
-        const state = inspect(date,authorizedStores);
-        done.push({file:file.originalname,index,date,imported,warnings,...state});
-        for (const item of authorizedStores) batchKeys.add(date+'-'+item.storeId);
-        continue;
+        const { days, token } = inspectFile(reports);
+        result.index = index;
+        result.token = token;
+        if (multipleDates) result.reports = days.map(({date, amounts}) => ({ date, amounts }));
+        else result.amounts = days[0].amounts;
+      } else {
+        result.inserted = writeReport(reports, file.originalname, confirmations[index]);
+        totalInserted += result.inserted;
       }
-      inserted = writeReport(date, authorizedStores,file.originalname,confirmations[index]);
-      for (const item of authorizedStores) batchKeys.add(date+'-'+item.storeId);
     } catch (error) {
       console.error('[shop-performance] 报表写入已回滚', error.code || error.name);
       failed.push({ file: file.originalname, error: /重新预览|休业/.test(error.message) ? error.message : '报表写入失败，未保存此文件的数据' });
       continue;
     }
 
-    totalInserted += inserted;
-    done.push({ file: file.originalname, date, inserted, imported, warnings });
+    for (const {date, stores} of reports) {
+      for (const {storeId} of stores) batchKeys.add(`${date}-${storeId}`);
+    }
+    done.push(result);
   }
 
   if (!done.length) {
@@ -1324,7 +1355,7 @@ app.post('/api/upload', requireAuth, upload.any(), (req, res) => {
   const payload = {
     ok: true,
     total_inserted: totalInserted,
-    files: done.sort((a, b) => (a.date < b.date ? -1 : 1)),
+    files: done.sort((a, b) => a.date.localeCompare(b.date)),
     failed
   };
   if (done.length === 1) {
